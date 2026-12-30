@@ -1,69 +1,114 @@
-# RAG_LIVE
+# Async Document RAG Microservice (`qdrant-groq-rag-api`)
 
-A command-line PDF question-answering project using retrieval-augmented generation (RAG). It loads `askrag.pdf`, splits its text into overlapping chunks, stores embeddings in Qdrant, and uses Groq to answer questions from the retrieved context.
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Async%20Queue-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Qdrant](https://img.shields.io/badge/Vector%20DB-Qdrant-DC244C?style=flat-square)](https://qdrant.tech/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](LICENSE)
 
-## How it works
+Asynchronous PDF Retrieval-Augmented Generation (RAG) API and CLI powered by **FastAPI**, **Valkey / Redis Queue (RQ)** background workers, **Qdrant**, **HuggingFace embeddings (`all-MiniLM-L6-v2`)**, and **Groq LLM inference (`qwen/qwen3.8-27b`)**.
 
-1. `main.py` reads the PDF with LangChain's `PyPDFLoader`.
-2. The document is split into 1,000-character chunks with 500-character overlap.
-3. `sentence-transformers/all-MiniLM-L6-v2` creates embeddings.
-4. The chunks and embeddings are saved in the Qdrant collection `Hexa_RAG`.
-5. `chat.py` searches that collection for relevant chunks and sends them with your question to the Groq chat API.
+Decouples slow embedding search and LLM generation from HTTP request threads so clients get an immediate `job_id` and poll cleanly for grounded, page-cited answers.
 
-## Requirements
+---
 
-- Python 3.10 or newer
-- Docker, to run Qdrant locally
-- A Groq API key
+## Architecture & Request Flow
 
-## Setup
+```mermaid
+flowchart LR
+    subgraph Ingestion ["1. Ingestion Pipeline (main.py)"]
+        PDF["askrag.pdf"] --> SPL["RecursiveCharacterTextSplitter (1000 / 500 overlap)"]
+        SPL --> EMB1["all-MiniLM-L6-v2 Embeddings"]
+        EMB1 --> QDR[("Qdrant (rag_collection :6333)")]
+    end
 
-Open PowerShell in the project directory and create a virtual environment:
+    subgraph Runtime ["2. Async Query API (server.py + worker.py)"]
+        CLI["Client"] -->|"GET /chat?query=..."| API["FastAPI (server.py)"]
+        API -->|"Enqueue Job"| RQ[("Valkey / Redis Queue (:6379)")]
+        API -->|"200 {status: queued, job_id}"| CLI
+        RQ --> WRK["RQ Worker (worker.py)"]
+        WRK -->|"Similarity Search"| QDR
+        QDR -->|"Top-K Chunks + page_label"| WRK
+        WRK -->|"Grounded Prompt"| GRQ["Groq LLM (qwen/qwen3.8-27b)"]
+        GRQ -->|"Cited Answer"| RQ
+        CLI -->|"GET /job-status?job_id=..."| API
+    end
+```
 
-```powershell
+---
+
+## Repository Structure
+
+```text
+qdrant-groq-rag-api/
+├── main.py                # PDF ingestion, chunking (1000/500), embedding & Qdrant indexing
+├── server.py              # FastAPI server exposing /, /chat, and /job-status
+├── rq_client.py           # Valkey / Redis Queue client setup
+├── worker.py              # Background RQ worker executing RAG retrieval + Groq completion
+├── chat.py                # Direct CLI querying interface
+├── docker-compose.yaml    # Local Valkey/Redis broker (:6379)
+├── requirements.txt       # Python dependencies
+└── askrag.pdf             # Sample source document
+```
+
+---
+
+## API Reference
+
+| Method & Path | Query Param | Response | Purpose |
+| :--- | :--- | :--- | :--- |
+| `GET /` | — | `{"status": "Server is up and running"}` | Health check |
+| `GET /chat` | `query` (string, required) | `{"status": "queued", "job_id": "<id>"}` | Enqueue background RAG query |
+| `GET /job-status` | `job_id` (string, required) | `{"status": "<state>", "result": "<answer>"}` | Poll worker status and grounded answer |
+
+---
+
+## Quick Start
+
+### 1. Environment & Infrastructure
+```bash
+git clone https://github.com/HP04Harsh/qdrant-groq-rag-api.git
+cd qdrant-groq-rag-api
+
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+pip install fastapi uvicorn rq redis
+
+# Configure API key
+echo "GROQ_API=your_groq_api_key_here" > .env
+
+# Start Valkey (Redis-compatible queue broker)
+docker compose up -d
+
+# Start Qdrant vector database
+docker run -d -p 6333:6333 qdrant/qdrant
 ```
 
-Start Qdrant on its default HTTP port:
-
-```powershell
-docker run -d --name qdrant -p 6333:6333 -p 6334:6334 -v qdrant_storage:/qdrant/storage qdrant/qdrant
-```
-
-Create a `.env` file in the project directory with your Groq API key:
-
-```dotenv
-GROQ_API=your_groq_api_key
-```
-
-The `.env` file is ignored by Git. Keep your API key private and do not commit it.
-
-## Usage
-
-First, index the PDF (run this again when you want to rebuild the collection):
-
-```powershell
+### 2. Index the PDF
+```bash
 python main.py
 ```
 
-Then start the interactive question-answering loop:
+### 3. Run the Worker & API Server
+```bash
+# Terminal 1 — Background RQ worker
+rq worker
 
-```powershell
-python chat.py
+# Terminal 2 — FastAPI server
+uvicorn server:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Type a question at the prompt. Enter `q`, `quit`, or `exit` to stop.
+### 4. Query the API
+```bash
+# Enqueue a query
+curl "http://localhost:8000/chat?query=Summarize+the+key+concepts"
 
-## Configuration
+# Poll result
+curl "http://localhost:8000/job-status?job_id=<YOUR_JOB_ID>"
+```
 
-- PDF path: `askrag.pdf` beside `main.py`
-- Qdrant URL: `http://localhost:6333/`
-- Qdrant collection: `Hexa_RAG`
-- Embedding model: `sentence-transformers/all-MiniLM-L6-v2`
-- Chunk size and overlap: 1,000 and 500 characters
-- Groq model: `openai/gpt-oss-120b`
+---
 
-Both scripts currently use these settings directly in code. Start Qdrant before running either script; run `main.py` before `chat.py` so the collection exists.
+## License
+
+Released under the [MIT License](LICENSE).
